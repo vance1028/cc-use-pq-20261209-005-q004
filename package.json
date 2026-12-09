@@ -1,0 +1,15 @@
+{
+  "name": "lensline",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.22.2",
+    "npm": "11.19.1"
+  },
+  "scripts": {
+    "build": "node tools/check-syntax.js",
+    "test": "node --test tests/*.test.js",
+    "acceptance": "node tools/acceptance.js"
+  }
+}
