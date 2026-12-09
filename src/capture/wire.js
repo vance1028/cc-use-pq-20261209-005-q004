@@ -19,6 +19,9 @@ const DEFINITIONS = new Map([
   [3, { kind: 'enter', bytes: 12, system: false }],
   [4, { kind: 'exit', bytes: 4, system: false }],
   [5, { kind: 'loss', bytes: 4, system: false }],
+  [6, { kind: 'fenceAfter', bytes: 4, system: false, buffered: true }],
+  [7, { kind: 'fenceBefore', bytes: 4, system: false, buffered: true }],
+  [8, { kind: 'expect', bytes: 6, system: true, buffered: true }],
   [255, { kind: 'seal', bytes: 36, system: true }],
 ]);
 
@@ -36,7 +39,8 @@ export function frameTag(bytes) {
 
 export function parseCaptureHeader(bytes) {
   requireEvidence(bytes.subarray(0, 8).equals(MAGIC), 'MAGIC', 'Invalid capture signature');
-  requireEvidence(bytes.readUInt16LE(8) === 1, 'VERSION', 'Unsupported capture version');
+  const version = bytes.readUInt16LE(8);
+  requireEvidence(version === 1 || version === 2, 'VERSION', 'Unsupported capture version');
   requireEvidence(
     bytes.readUInt16LE(10) === 0 && bytes.readUInt32LE(12) === HEADER_BYTES
       && bytes.readBigUInt64LE(32) === 0n,
@@ -44,10 +48,10 @@ export function parseCaptureHeader(bytes) {
   );
   const session = bytes.subarray(16, 32).toString('hex');
   requireEvidence(session !== '0'.repeat(32), 'SESSION', 'Capture session must be nonzero');
-  return { session, version: 1, clock: 'monotonic-ns' };
+  return { session, version, clock: 'monotonic-ns' };
 }
 
-export function parseFrameHeader(bytes, offset) {
+export function parseFrameHeader(bytes, offset, version = 1) {
   const length = bytes.readUInt32LE(0);
   const seq = bytes.readUInt32LE(4);
   const time = bytes.readBigUInt64LE(8);
@@ -58,7 +62,10 @@ export function parseFrameHeader(bytes, offset) {
     bytes[19] === 0 && bytes.readUInt32LE(20) === 0,
     'FRAME_FLAGS', 'Reserved frame bits must be zero', location,
   );
-  requireEvidence(def, 'KIND', 'Unknown capture frame kind', location);
+  requireEvidence(
+    def && (!def.buffered || version === 2),
+    'KIND', 'Unknown capture frame kind', location,
+  );
   requireEvidence(
     length <= MAX_PAYLOAD && length === def.bytes,
     'FRAME_LENGTH', 'Unexpected payload size for frame kind', location,
@@ -74,6 +81,15 @@ export function parsePayload(frame, payload) {
   const id = payload.readUInt32LE(0);
   if (kind === 'seal') {
     return { ...event, count: id, digest: payload.subarray(4).toString('hex') };
+  }
+  if (kind === 'expect') {
+    const subjectLane = payload.readUInt16LE(0);
+    const expected = payload.readUInt32LE(2);
+    requireEvidence(
+      subjectLane !== 0 && expected !== 0,
+      'PAYLOAD', 'Expectation needs a nonzero lane and count', location,
+    );
+    return { ...event, subjectLane, expected };
   }
   requireEvidence(id !== 0, 'PAYLOAD', 'Frame identifier or loss count must be nonzero', location);
   switch (kind) {
@@ -92,16 +108,20 @@ export function parsePayload(frame, payload) {
       return { ...event, call: id };
     case 'loss':
       return { ...event, dropped: id };
+    case 'fenceAfter':
+    case 'fenceBefore':
+      return { ...event, systemSeq: id };
     default:
       throw new Error('Frame kind was not validated');
   }
 }
 
-export function makeHeader(session) {
+export function makeHeader(session, version = 1) {
   requireEvidence(SESSION_ID.test(session) && session !== '0'.repeat(32), 'SESSION', 'Invalid capture session');
+  requireEvidence(version === 1 || version === 2, 'ENCODE', 'Unsupported capture version');
   const bytes = Buffer.alloc(HEADER_BYTES);
   MAGIC.copy(bytes);
-  bytes.writeUInt16LE(1, 8);
+  bytes.writeUInt16LE(version, 8);
   bytes.writeUInt32LE(HEADER_BYTES, 12);
   Buffer.from(session, 'hex').copy(bytes, 16);
   return bytes;
@@ -145,6 +165,17 @@ function payloadFor(event, kindId) {
     case 'loss':
       payload.writeUInt32LE(positiveId(event.dropped, 'loss count'));
       break;
+    case 'fenceAfter':
+    case 'fenceBefore':
+      payload.writeUInt32LE(positiveId(event.systemSeq, 'system sequence'));
+      break;
+    case 'expect': {
+      const subjectLane = Number(unsigned(event.subjectLane, 0xffff, 'lane'));
+      requireEvidence(subjectLane > 0, 'ENCODE', 'Expected a nonzero expectation lane');
+      payload.writeUInt16LE(subjectLane, 0);
+      payload.writeUInt32LE(positiveId(event.expected, 'expectation'), 2);
+      break;
+    }
     case 'seal':
       payload.writeUInt32LE(event.count);
       Buffer.from(event.digest, 'hex').copy(payload, 4);

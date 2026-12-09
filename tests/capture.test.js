@@ -126,7 +126,7 @@ test('header version, reserved fields, and frame shapes have explicit errors', a
   const initial = encodeCapture(session, events);
   const cases = [
     [0, 0, 'MAGIC'],
-    [8, 2, 'VERSION'],
+    [8, 3, 'VERSION'],
     [32, 1, 'HEADER'],
     [HEADER_BYTES, 63, 'FRAME_LENGTH'],
     [HEADER_BYTES + 16, 1, 'LANE'],

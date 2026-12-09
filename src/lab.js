@@ -10,7 +10,7 @@ import { compareReports, projectMetrics } from './report/metrics.js';
 export async function analyze({ capture, catalog, workload }) {
   requireEvidence(typeof workload === 'string' && COMPONENT.test(workload), 'WORKLOAD', 'Invalid workload identifier');
   const artifacts = await loadCatalog(catalog);
-  const replay = new Replay(artifacts);
+  let replay;
   const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
   const handle = await open(capture, flags);
   let evidence;
@@ -19,7 +19,12 @@ export async function analyze({ capture, catalog, workload }) {
     requireEvidence(info.isFile(), 'FILE_TYPE', 'Expected a regular local capture file');
     requireEvidence(info.size <= MAX_CAPTURE_BYTES, 'CAPTURE_SIZE', 'Capture exceeds its size limit');
     const chunks = handle.createReadStream({ autoClose: false });
-    evidence = await readCapture(chunks, { onEvent: event => replay.accept(event) });
+    evidence = await readCapture(chunks, {
+      onHeader: header => {
+        replay = new Replay(artifacts, { version: header.version });
+      },
+      onEvent: event => replay.accept(event),
+    });
     requireEvidence(evidence.byteLength === info.size, 'FILE_CHANGED', 'Capture changed size during analysis');
   } finally {
     await handle.close();

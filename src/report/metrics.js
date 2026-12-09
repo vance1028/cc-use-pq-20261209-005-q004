@@ -43,12 +43,14 @@ function accumulate(group, call) {
 
 export function projectMetrics(replay) {
   const groups = new Map();
+  const buffered = replay.evidence.version === 2;
   const counts = {
     calls: 0,
     complete: 0,
     incomplete: 0,
     unresolved: 0,
     unresolvedComplete: 0,
+    ...(buffered ? { contested: 0 } : {}),
   };
   for (const call of replay.calls) {
     const resolution = call.resolution;
@@ -57,6 +59,7 @@ export function projectMetrics(replay) {
     if (resolution.status !== 'resolved') {
       counts.unresolved += 1;
       if (call.status === 'complete') counts.unresolvedComplete += 1;
+      if (buffered && resolution.status === 'contested') counts.contested += 1;
       continue;
     }
     const key = JSON.stringify([

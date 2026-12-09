@@ -4,12 +4,15 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileWorkload, insertLoss, recordWorkload } from '../tests/fixtures/native-workload.js';
+import { writeHotSwap } from '../tests/fixtures/buffered.js';
 
 const root = await mkdtemp(join(tmpdir(), 'lensline-acceptance-'));
 const store = join(root, 'archive');
 const goodA = '1'.repeat(32);
 const goodB = '2'.repeat(32);
 const gap = '3'.repeat(32);
+const swapPartial = '4'.repeat(32);
+const swapFull = '5'.repeat(32);
 const cli = (command, ...args) => JSON.parse(execFileSync(
   process.execPath, ['src/main.js', command, '--store', store, ...args], { encoding: 'utf8' },
 ));
@@ -67,6 +70,40 @@ try {
   assert.equal(JSON.parse(rejected.stderr).code, 'TRUNCATED');
   assert.deepEqual(cli('list').sessions, [goodA, goodB, gap]);
 
+  // Buffered hot-swap: two worker lanes flush late around a same-address
+  // plugin swap; one lane's buffer arrives short first, then complete.
+  const partialSwap = await writeHotSwap(root, baseline, candidate, swapPartial, { truncateLane2: true });
+  const fullSwap = await writeHotSwap(root, baseline, candidate, swapFull);
+  const partialReceipt = cli('ingest', ...intake(partialSwap));
+  assert.equal(partialReceipt.coverage.state, 'qualified');
+  const partialShow = cli('show', '--session', swapPartial);
+  assert.equal(partialShow.counts.contested, 1);
+  assert.equal(partialShow.counts.complete, 11);
+  const swapDiagnostics = cli('read', '--session', swapPartial, '--view', 'diagnostics').items;
+  assert.ok(swapDiagnostics.some(row => row.code === 'lane-incomplete' && row.lane === 2));
+  const oldDigest = workload.variants[0].digest;
+  const newDigest = workload.variants[1].digest;
+  const partialOld = partialShow.metrics.find(row => row.artifact === oldDigest && row.symbol === 'collect_mean');
+  assert.equal(partialOld.complete, 3);
+  const rechecked = cli('verify', '--session', swapPartial, '--expect', partialReceipt.digest,
+    '--capture', partialSwap.capture, '--catalog', partialSwap.catalog);
+  assert.equal(rechecked.status, 'verified-replay');
+
+  const fullReceipt = cli('ingest', ...intake(fullSwap));
+  const fullShow = cli('show', '--session', swapFull);
+  assert.equal(fullShow.counts.complete, 19);
+  assert.equal(fullShow.counts.contested, 1);
+  assert.equal(fullShow.metrics.find(row => row.artifact === oldDigest && row.symbol === 'calibrate').complete, 6);
+  assert.equal(fullShow.metrics.find(row => row.artifact === newDigest && row.symbol === 'calibrate').complete, 6);
+  const swapCalls = cli('read', '--session', swapFull, '--view', 'calls', '--limit', '50').items;
+  const contested = swapCalls.find(row => row.resolution.status === 'contested');
+  assert.deepEqual(contested.resolution.candidates.map(row => row.artifact), [oldDigest, newDigest]);
+  const fenced = swapCalls.filter(row => row.call === 90 || row.call === 91);
+  assert.equal(swapCalls.find(row => row.call === 90).resolution.artifact, oldDigest);
+  assert.equal(swapCalls.find(row => row.call === 91).resolution.artifact, newDigest);
+  assert.ok(fenced.every(row => row.status === 'complete'));
+  assert.equal(cli('show', '--session', swapPartial).digest, partialReceipt.digest);
+
   process.stdout.write(JSON.stringify({
     versions: workload.variants.map(variant => variant.digest),
     symbols: validComparison.groups.map(group => group.symbol),
@@ -77,6 +114,14 @@ try {
     suppressedComparisons: qualifiedComparison.groups.length,
     retryDigestMatched: retry.digest === first.digest,
     truncatedRejected: JSON.parse(rejected.stderr).code,
+    hotSwap: {
+      partialComplete: partialShow.counts.complete,
+      fullComplete: fullShow.counts.complete,
+      contested: fullShow.counts.contested,
+      laneShort: swapDiagnostics.find(row => row.code === 'lane-incomplete').received,
+      credentialsRechecked: rechecked.status === 'verified-replay',
+      partialDigestStable: cli('show', '--session', swapPartial).digest === partialReceipt.digest,
+    },
   }) + '\n');
 } finally {
   await rm(root, { recursive: true, force: true });
